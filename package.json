@@ -1,0 +1,31 @@
+{
+  "name": "astra-p2p-desktop",
+  "version": "1.0.0",
+  "description": "ASTRA P2P Desktop Messenger (Compatible with ASTRA APK v2)",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "build:win": "electron-builder --win portable"
+  },
+  "devDependencies": {
+    "electron": "^32.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.astra.p2pdesktop",
+    "productName": "ASTRA-P2P-Desktop",
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "ASTRA-P2P-Desktop.exe"
+    }
+  }
+}
