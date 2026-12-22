@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ASTRA P2P Desktop</title>
-  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
   <style>
     :root {
       --bg-deep: #07060b;
@@ -1405,11 +1405,6 @@
       };
     }
 
-    function isPeerOnline(id) {
-      const c = connections.get(id);
-      return !!(c && c.open);
-    }
-
     function showToast(text, targetChatId = null) {
       toastText.textContent = text;
       toastTargetChat = targetChatId;
@@ -1429,13 +1424,6 @@
       renderAvatar(headerAvatar, myProfile.avatar, name);
       headerNameRow.innerHTML = `<span class="${myProfile.nameStyle || 'name-normal'}">${escapeHtml(name)}</span> ${getBadgeHTML(myProfile.badge)}`;
       headerIdSub.textContent = '@' + myId;
-    }
-
-    function updateGlobalStatus() {
-      let onlineCount = 0;
-      connections.forEach(c => { if (c.open) onlineCount++; });
-      statusPill.className = 'status-pill' + (onlineCount > 0 ? ' online' : '');
-      statusText.textContent = `${onlineCount} в сети`;
     }
 
     function renderChatsList() {
@@ -1490,7 +1478,7 @@
       renderAvatar(chatPeerAvatar, prof.avatar, prof.name || activeChatId);
       chatPeerDot.className = 'online-dot' + (online ? ' on' : '');
       chatPeerName.innerHTML = `<span class="${prof.nameStyle || 'name-normal'}">${escapeHtml(prof.name || activeChatId)}</span> ${getBadgeHTML(prof.badge)}`;
-      chatPeerStatus.textContent = online ? 'В сети (P2P)' : 'Не в сети';
+      chatPeerStatus.textContent = online ? 'В сети' : 'Не в сети';
       chatPeerStatus.className = 'peer-status-sub' + (online ? ' on' : '');
     }
 
@@ -1593,72 +1581,110 @@
       renderChatsList();
     }
 
-    // ===== P2P NETWORK (SAME PROTOCOL AS APK v2) =====
+    
+    // ===== MQTT OVER WSS RELAY NETWORK (ZERO SERVERS, WORKS ON 4G & WI-FI) =====
+    const RELAY_URL = 'wss://broker.emqx.io:8084/mqtt';
+    const TOPIC_PREFIX = 'astra_v3_relay_net/u/';
+    let mqttClient = null;
+    let relayConnected = false;
+    const peerLastSeen = new Map();
+    let pingInterval = null;
+
+    function normalizeId(raw) {
+      return String(raw || '').trim().toLowerCase().replace(/^@/, '').replace(/[^a-z0-9_-]/g, '');
+    }
+
+    function isPeerOnline(id) {
+      const last = peerLastSeen.get(id);
+      return !!(last && (Date.now() - last) < 55000);
+    }
+
+    function updateGlobalStatus() {
+      if (relayConnected) {
+        let onlineCount = 0;
+        Object.keys(chats).forEach(id => { if (isPeerOnline(id)) onlineCount++; });
+        statusPill.className = 'status-pill online';
+        statusText.textContent = onlineCount > 0 ? `${onlineCount} в сети` : 'В сети';
+      } else {
+        statusPill.className = 'status-pill';
+        statusText.textContent = 'Нет сети';
+      }
+    }
+
+    function publishToPeer(targetId, obj) {
+      if (!mqttClient || !relayConnected) return false;
+      const packet = JSON.stringify({ ...obj, from: myId });
+      mqttClient.publish(TOPIC_PREFIX + targetId, packet, { qos: 0 });
+      return true;
+    }
+
     function broadcastProfile() {
-      const packet = { type: 'profile', profile: { ...myProfile, id: myId } };
-      connections.forEach(conn => {
-        if (conn.open) conn.send(packet);
+      Object.keys(chats).forEach(id => {
+        publishToPeer(id, { type: 'profile', profile: { ...myProfile, id: myId } });
       });
     }
 
-    function setupConnection(conn) {
-      conn.on('open', () => {
-        connections.set(conn.peer, conn);
-        ensureChat(conn.peer);
-        conn.send({ type: 'profile', profile: { ...myProfile, id: myId } });
-        updateGlobalStatus();
-        updateActiveChatHeader();
-        renderChatsList();
-        if (activeChatId === conn.peer) {
-          pushChatMessage(conn.peer, 'sys', 'Прямое соединение установлено', false);
-        } else {
-          const prof = getPeerProfile(conn.peer);
-          showToast(`В сети: ${prof.name || conn.peer}`, conn.peer);
-        }
+    function pingAllFriends() {
+      if (!relayConnected) return;
+      Object.keys(chats).forEach(id => {
+        publishToPeer(id, { type: 'ping', profile: { ...myProfile, id: myId } });
       });
-
-      conn.on('data', (data) => {
-        if (!data || !data.type) return;
-        if (data.type === 'profile' && data.profile) {
-          peerProfiles[conn.peer] = data.profile;
-          savePeerProfiles();
-          updateActiveChatHeader();
-          renderChatsList();
-          return;
-        }
-        if (data.type === 'text' || data.type === 'image' || data.type === 'sticker') {
-          pushChatMessage(conn.peer, data.type, data.payload, false, data.ts || Date.now());
-        }
-      });
-
-      conn.on('close', () => {
-        if (connections.get(conn.peer) === conn) connections.delete(conn.peer);
-        updateGlobalStatus();
-        updateActiveChatHeader();
-        renderChatsList();
-      });
-
-      conn.on('error', () => {
-        updateGlobalStatus();
-        updateActiveChatHeader();
-        renderChatsList();
-      });
+      updateGlobalStatus();
+      updateActiveChatHeader();
+      renderChatsList();
     }
 
     function connectToPeer(targetId, verbose = true) {
-      if (!peer || !targetId || targetId === myId) return;
-      ensureChat(targetId);
-      if (isPeerOnline(targetId)) {
-        if (verbose) showToast('Уже в сети');
+      const cleanId = normalizeId(targetId);
+      if (!cleanId || cleanId === myId) return;
+      ensureChat(cleanId);
+      if (!relayConnected) {
+        if (verbose) showToast('Нет связи с релеем, переподключение...');
         return;
       }
-      if (verbose) showToast(`Подключение к @${targetId}...`);
-      const conn = peer.connect(targetId, { reliable: true });
-      setupConnection(conn);
+      publishToPeer(cleanId, { type: 'ping', profile: { ...myProfile, id: myId } });
+      if (verbose) showToast(`Запрос отправлен @${cleanId}`);
+    }
+
+    function handleIncomingPacket(data) {
+      if (!data || !data.from || !data.type) return;
+      const fromId = normalizeId(data.from);
+      if (!fromId || fromId === myId) return;
+
+      const wasOnline = isPeerOnline(fromId);
+      peerLastSeen.set(fromId, Date.now());
+      ensureChat(fromId);
+
+      if (data.profile) {
+        peerProfiles[fromId] = data.profile;
+        savePeerProfiles();
+      }
+
+      if (data.type === 'ping') {
+        publishToPeer(fromId, { type: 'pong', profile: { ...myProfile, id: myId } });
+      }
+
+      if (!wasOnline && (data.type === 'ping' || data.type === 'pong')) {
+        if (activeChatId === fromId) {
+          // status header will turn green
+        } else if (data.type === 'ping') {
+          const prof = getPeerProfile(fromId);
+          showToast(`В сети: ${prof.name || fromId}`, fromId);
+        }
+      }
+
+      if (data.type === 'text' || data.type === 'image' || data.type === 'sticker') {
+        
+        pushChatMessage(fromId, data.type, data.payload, false, data.ts || Date.now());
+      }
+
+      updateGlobalStatus();
+      updateActiveChatHeader();
+      renderChatsList();
     }
 
     function startPeer() {
-      const raw = myIdInput.value.trim().replace(/[^a-zA-Z0-9_-]/g, '');
+      const raw = normalizeId(myIdInput.value);
       if (!raw) {
         loginError.textContent = 'Только латиница, цифры, _ или -';
         return;
@@ -1670,49 +1696,80 @@
       localStorage.setItem('astra_desktop_profile', JSON.stringify(myProfile));
 
       startBtn.disabled = true;
+      loginError.textContent = 'Подключение к сети...';
 
-      peer = new Peer(myId, {
-        debug: 1,
-        config: {
-          iceServers: [
-            { urls: 'stun:stun.l.google.com:19302' },
-            { urls: 'stun:stun1.l.google.com:19302' },
-            { urls: 'stun:stun.cloudflare.com:3478' }
-          ]
-        }
+      const clientId = 'astra_' + myId + '_' + Math.random().toString(16).slice(2, 8);
+      mqttClient = mqtt.connect(RELAY_URL, {
+        clientId,
+        clean: true,
+        connectTimeout: 10000,
+        reconnectPeriod: 2500,
+        keepalive: 25
       });
 
-      peer.on('open', (id) => {
-        myId = id;
-        updateHeaderProfile();
-        updateGlobalStatus();
-        renderStickerGrid();
-        renderChatsList();
-        loginScreen.style.display = 'none';
-        appScreen.style.display = 'flex';
-      });
+      let enteredApp = false;
 
-      peer.on('connection', (conn) => setupConnection(conn));
-
-      peer.on('error', (err) => {
-        if (loginScreen.style.display !== 'none') {
-          startBtn.disabled = false;
-          if (err.type === 'unavailable-id') {
-            loginError.textContent = 'Этот ID уже занят';
-          } else {
-            loginError.textContent = 'Ошибка: ' + (err.type || err.message);
+      mqttClient.on('connect', () => {
+        relayConnected = true;
+        mqttClient.subscribe(TOPIC_PREFIX + myId, { qos: 0 }, () => {
+          if (!enteredApp) {
+            enteredApp = true;
+            loginError.textContent = '';
+            updateHeaderProfile();
+            renderStickerGrid();
+            renderChatsList();
+            loginScreen.style.display = 'none';
+            appScreen.style.display = 'flex';
           }
-        } else if (err.type === 'peer-unavailable') {
-          showToast('Друг сейчас не в сети');
+          updateGlobalStatus();
+          pingAllFriends();
+        });
+      });
+
+      mqttClient.on('message', (topic, message) => {
+        try {
+          const data = JSON.parse(message.toString());
+          handleIncomingPacket(data);
+        } catch (_) {}
+      });
+
+      mqttClient.on('offline', () => {
+        relayConnected = false;
+        updateGlobalStatus();
+      });
+
+      mqttClient.on('close', () => {
+        relayConnected = false;
+        updateGlobalStatus();
+      });
+
+      mqttClient.on('error', (err) => {
+        if (!enteredApp) {
+          startBtn.disabled = false;
+          loginError.textContent = 'Ошибка подключения к сети';
         }
       });
+
+      if (pingInterval) clearInterval(pingInterval);
+      pingInterval = setInterval(pingAllFriends, 20000);
     }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && mqttClient) {
+        if (!relayConnected) mqttClient.reconnect();
+        else pingAllFriends();
+      }
+    });
+
+    window.addEventListener('online', () => {
+      if (mqttClient && !relayConnected) mqttClient.reconnect();
+    });
 
     startBtn.addEventListener('click', startPeer);
     myIdInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') startPeer(); });
 
     function handleAddFriend() {
-      const target = friendIdInput.value.trim().replace(/^@/, '').replace(/[^a-zA-Z0-9_-]/g, '');
+      const target = normalizeId(friendIdInput.value);
       if (!target || target === myId) return;
       friendIdInput.value = '';
       openChat(target);
@@ -1722,16 +1779,15 @@
     connectBtn.addEventListener('click', handleAddFriend);
     friendIdInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') handleAddFriend(); });
 
-    // ===== SENDING MESSAGES, PHOTOS & CTRL+V PASTE =====
+    // ===== SENDING MESSAGES & PHOTOS TO ACTIVE FRIEND =====
     function sendToActivePeer(type, payload) {
       if (!activeChatId) return;
-      const conn = connections.get(activeChatId);
-      if (!conn || !conn.open) {
-        showToast('Друг не в сети — нажми кнопку обновления');
+      if (!relayConnected) {
+        showToast('Нет подключения к сети...');
         return;
       }
       const ts = Date.now();
-      conn.send({ type, payload, ts });
+      publishToPeer(activeChatId, { type, payload, ts, profile: { ...myProfile, id: myId } });
       pushChatMessage(activeChatId, type, payload, true, ts);
     }
 
@@ -1752,12 +1808,12 @@
         const img = new Image();
         img.onload = () => {
           const canvas = document.createElement('canvas');
-          const maxSide = 900;
+          const maxSide = 720;
           const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
           canvas.width = Math.round(img.width * scale);
           canvas.height = Math.round(img.height * scale);
           canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
-          const compressed = canvas.toDataURL('image/jpeg', 0.78);
+          const compressed = canvas.toDataURL('image/jpeg', 0.72);
           sendToActivePeer('image', compressed);
         };
         img.src = ev.target.result;
